@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VJudge 团队榜单补全
 // @namespace    https://vjudge.net/
-// @version      1.1.1
+// @version      1.1.2
 // @description  团队比赛榜单隐藏管理角色、保留已有提交，并补全尚未提交的普通成员。
 // @author       Codex
 // @license      MIT
@@ -158,10 +158,14 @@
         return Array.from(uniqueMembers.values());
     }
 
+    function hasFreshMemberCache(groupUrl) {
+        const cached = state.memberCache.get(groupUrl);
+        return Boolean(cached && Date.now() - cached.fetchedAt < MEMBER_CACHE_TTL_MS);
+    }
+
     async function loadMembers(groupUrl, forceRefresh) {
         const cached = state.memberCache.get(groupUrl);
-        const cacheIsFresh = cached && Date.now() - cached.fetchedAt < MEMBER_CACHE_TTL_MS;
-        if (!forceRefresh && cacheIsFresh) {
+        if (!forceRefresh && hasFreshMemberCache(groupUrl)) {
             return cached.members;
         }
 
@@ -539,7 +543,9 @@
         const requestGeneration = ++state.requestGeneration;
         const forceRefresh = state.forceRefresh;
         state.forceRefresh = false;
-        setText(summary, "正在读取团队成员");
+        if (forceRefresh || !hasFreshMemberCache(groupUrl)) {
+            setText(summary, "正在读取团队成员");
+        }
 
         try {
             const members = await loadMembers(groupUrl, forceRefresh);
@@ -568,17 +574,45 @@
         }, RECONCILE_DELAY_MS);
     }
 
+    function nodeContainsRankStructure(node) {
+        if (!(node instanceof Element)) {
+            return false;
+        }
+        return node.matches('#contest-rank-table, a[href^="/group/"]')
+            || Boolean(node.querySelector('#contest-rank-table, a[href^="/group/"]'));
+    }
+
+    function isSyntheticRankNode(node) {
+        return node instanceof Element
+            && (node.matches(SYNTHETIC_ROW_SELECTOR) || Boolean(node.closest(SYNTHETIC_ROW_SELECTOR)));
+    }
+
+    function mutationNeedsReconcile(mutation) {
+        const target = mutation.target instanceof Element
+            ? mutation.target
+            : mutation.target.parentElement;
+
+        if (target?.closest?.(`.${SCRIPT_PREFIX}-controls, tr.${SCRIPT_PREFIX}-row`)) {
+            return false;
+        }
+
+        if (target?.closest?.("#contest-rank-table")) {
+            const changedElements = [...mutation.addedNodes, ...mutation.removedNodes]
+                .filter((node) => node instanceof Element);
+            return changedElements.length === 0
+                || !changedElements.every(isSyntheticRankNode);
+        }
+
+        return [...mutation.addedNodes, ...mutation.removedNodes].some(nodeContainsRankStructure);
+    }
+
     function start() {
         if (!getContestId()) {
             return;
         }
 
         state.observer = new MutationObserver((mutations) => {
-            const onlyOwnChanges = mutations.every((mutation) => {
-                const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
-                return target?.closest?.(`.${SCRIPT_PREFIX}-controls, tr.${SCRIPT_PREFIX}-row`);
-            });
-            if (!onlyOwnChanges) {
+            if (mutations.some(mutationNeedsReconcile)) {
                 scheduleReconcile();
             }
         });
